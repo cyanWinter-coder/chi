@@ -68,6 +68,9 @@ func (mx *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check if a routing context already exists from a parent router.
+	// Nested routers (e.g. mounted subrouters) serve directly: the root
+	// router alone coordinates response finalization, so a request is
+	// never finalized twice.
 	rctx, _ := r.Context().Value(RouteCtxKey).(*Context)
 	if rctx != nil {
 		mx.handler.ServeHTTP(w, r)
@@ -83,12 +86,50 @@ func (mx *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rctx.Routes = mx
 	rctx.parentCtx = r.Context()
 
+	// Derive a request context that carries the routing context and the
+	// response finalizer. It is canceled when the client goes away (via the
+	// parent context) or once the root router is done serving the request,
+	// so any context derived downstream is canceled in both cases.
+	fin := newFinalizer()
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	ctx = context.WithValue(ctx, RouteCtxKey, rctx)
+	ctx = context.WithValue(ctx, finalizeCtxKey, fin)
+
 	// NOTE: r.WithContext() causes 2 allocations and context.WithValue() causes 1 allocation
-	r = r.WithContext(context.WithValue(r.Context(), RouteCtxKey, rctx))
+	r = r.WithContext(ctx)
 
 	// Serve the request and once its done, put the request context back in the sync pool
-	mx.handler.ServeHTTP(w, r)
+	mx.serveHTTP(&finalizeWriter{ResponseWriter: w, fin: fin, ctx: ctx}, r, rctx, fin)
 	mx.pool.Put(rctx)
+}
+
+// serveHTTP runs the computed mux handler under the response finalizer.
+// It recovers panics from the handler chain: a panic before anything was
+// written produces a single 5xx response, while a panic after the headers
+// were committed cannot mix an error body into the response. Exactly one
+// FinalState is computed per request, recording the matched method, the
+// full route pattern and the reason the response was terminated.
+func (mx *Mux) serveHTTP(w http.ResponseWriter, r *http.Request, rctx *Context, fin *finalizer) {
+	defer func() {
+		reason := ReasonCompleted
+		var panicVal any
+		if rvr := recover(); rvr != nil {
+			if rvr == http.ErrAbortHandler {
+				// Don't intercept aborts, the net/http server owns them.
+				// Finalize the request first, then re-panic.
+				fin.finalize(r, rctx, ReasonCompleted, nil)
+				panic(rvr)
+			}
+			reason = ReasonPanic
+			panicVal = rvr
+			if fin.currentPhase() == PhaseUnwritten {
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}
+		fin.finalize(r, rctx, reason, panicVal)
+	}()
+	mx.handler.ServeHTTP(w, r)
 }
 
 // Use appends a middleware handler to the Mux middleware stack.
