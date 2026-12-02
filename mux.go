@@ -76,19 +76,69 @@ func (mx *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Fetch a RouteContext object from the sync pool, and call the computed
 	// mx.handler that is comprised of mx.middlewares + mx.routeHTTP.
-	// Once the request is finished, reset the routing context and put it back
-	// into the pool for reuse from another request.
+	// The routing context is returned to the pool exactly once, including
+	// when the chain panics or aborts, via the deferred Put below.
 	rctx = mx.pool.Get().(*Context)
 	rctx.Reset()
 	rctx.Routes = mx
 	rctx.parentCtx = r.Context()
+	defer mx.pool.Put(rctx)
 
-	// NOTE: r.WithContext() causes 2 allocations and context.WithValue() causes 1 allocation
-	r = r.WithContext(context.WithValue(r.Context(), RouteCtxKey, rctx))
+	// The root Mux owns the request's unique completion state. Nested
+	// routers reach the rctx != nil branch above and share this finalizer
+	// through the request context, so a request is finalized exactly once
+	// no matter how many mounted routers it passes through.
+	fin := newFinalizer()
+	// Derive a context that is canceled both when the client goes away
+	// (via the parent request context) and once the root router is done
+	// serving the request. The finalize writer uses it to refuse writes to
+	// a gone client; middleware and handlers still observe cancellation.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	ctx = context.WithValue(ctx, RouteCtxKey, rctx)
+	ctx = context.WithValue(ctx, finalizeCtxKey, fin)
+	r = r.WithContext(ctx)
 
-	// Serve the request and once its done, put the request context back in the sync pool
+	// Serve the request through the completion-coordinating writer.
+	// serveChain funnels normal return, short-circuit and panic into a
+	// single finalization and never rewrites a committed response.
+	mx.serveChain(&finalizeWriter{ResponseWriter: w, fin: fin, ctx: ctx}, r, rctx, fin)
+}
+
+// serveChain runs the computed middleware chain and settles the request's
+// unique completion state exactly once.
+//
+// A panic before the response is committed produces a single 500 response
+// here (unless a downstream recoverer already handled it); a panic after
+// headers or body were committed leaves the response untouched.
+// http.ErrAbortHandler is not intercepted as an error: the request is
+// finalized first and the panic is re-raised so the net/http server owns
+// the connection abort.
+func (mx *Mux) serveChain(w http.ResponseWriter, r *http.Request, rctx *Context, fin *finalizer) {
+	defer func() {
+		if rvr := recover(); rvr != nil {
+			if rvr == http.ErrAbortHandler {
+				fin.finalize(r, rctx, ReasonCompleted, nil)
+				panic(rvr)
+			}
+
+			// Only synthesize the terminal 500 when nothing has been
+			// committed yet. A stock or custom recoverer inside the chain
+			// normally reaches this point with the panic already recovered;
+			// this branch is the root safety net for chains without one.
+			if fin.currentPhase() == PhaseUnwritten {
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+			fin.finalize(r, rctx, ReasonPanic, rvr)
+			return
+		}
+
+		// Normal return covers both a full chain execution and a middleware
+		// that short-circuited by writing a response without calling next.
+		fin.finalize(r, rctx, ReasonCompleted, nil)
+	}()
+
 	mx.handler.ServeHTTP(w, r)
-	mx.pool.Put(rctx)
 }
 
 // Use appends a middleware handler to the Mux middleware stack.

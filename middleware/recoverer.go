@@ -18,9 +18,20 @@ import (
 // backtrace), and returns a HTTP 500 (Internal Server Error) status if
 // possible. Recoverer prints a request ID if one is provided.
 //
+// The ResponseWriter is wrapped so that Recoverer knows whether the
+// response has already been committed: if the chain panicked after a
+// status or body was written, the original response is preserved instead
+// of appending a second 500 (which net/http would reject as a superfluous
+// WriteHeader and which could mix an error status into a partial response).
+//
 // Alternatively, look at https://github.com/go-chi/httplog middleware pkgs.
 func Recoverer(next http.Handler) http.Handler {
 	fn := func(w http.ResponseWriter, r *http.Request) {
+		// Track the committed status through the whole downstream chain and
+		// preserve the optional ResponseWriter interfaces (Flush, Hijack,
+		// ReadFrom, Push) via the package's standard wrapper.
+		ww := NewWrapResponseWriter(w, r.ProtoMajor)
+
 		defer func() {
 			if rvr := recover(); rvr != nil {
 				if rvr == http.ErrAbortHandler {
@@ -36,13 +47,17 @@ func Recoverer(next http.Handler) http.Handler {
 					PrintPrettyStack(rvr)
 				}
 
-				if r.Header.Get("Connection") != "Upgrade" {
-					w.WriteHeader(http.StatusInternalServerError)
+				// Only synthesize a 500 when no final status has been
+				// committed yet. Status() is 0 until the first final
+				// WriteHeader (or an implicit 200 from Write/Flush);
+				// 1xx informational responses do not count as a commit.
+				if r.Header.Get("Connection") != "Upgrade" && ww.Status() == 0 {
+					ww.WriteHeader(http.StatusInternalServerError)
 				}
 			}
 		}()
 
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(ww, r)
 	}
 
 	return http.HandlerFunc(fn)
