@@ -129,17 +129,7 @@ func ClientIPFromXFF(trustedIPPrefixes ...string) func(http.Handler) http.Handle
 			if peer, untrusted := untrustedPeer(r, prefixes); untrusted {
 				found = peer
 			} else {
-				walkXFF(r.Header[xForwardedForHeader], func(v string) bool {
-					ip, ok := parseHeaderAddr(v)
-					if !ok {
-						return true // fail-closed; leave found unset
-					}
-					if inAnyPrefix(ip, prefixes) {
-						return false // trusted hop; keep walking left
-					}
-					found = ip
-					return true
-				})
+				walkXFF(r.Header[xForwardedForHeader], newChainSelector(prefixes, &found, parseHeaderAddr))
 			}
 			if found.IsValid() {
 				r = r.WithContext(context.WithValue(r.Context(), clientIPCtxKey, found))

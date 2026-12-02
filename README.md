@@ -353,7 +353,10 @@ with `net/http` can be used with chi's mux.
 | [Profiler]             | Easily attach net/http/pprof to your routers                            |
 | [ClientIPFromHeader]   | Capture client IP from a trusted single-IP header (X-Real-IP, CF-Connecting-IP, ...) |
 | [ClientIPFromXFF]      | Capture client IP from X-Forwarded-For, skipping listed trusted CIDR prefixes |
+| [ClientIPFromForwarded] | Capture client IP from the RFC 7239 `Forwarded` header, skipping listed trusted CIDR prefixes |
+| [ClientIPFromProxyHeaders] | One resolver for `Forwarded` and `X-Forwarded-For` behind one explicit trusted CIDR chain |
 | [ClientIPFromXFFTrustedProxies] | Capture client IP from X-Forwarded-For given a fixed number of trusted proxies |
+| [ClientIPFromForwardedTrustedProxies] | Capture client IP from `Forwarded` given a fixed number of trusted proxies |
 | [ClientIPFromRemoteAddr] | Capture client IP from the TCP RemoteAddr (server directly on the public internet) |
 | [RealIP]               | Deprecated — vulnerable to IP spoofing; use [ClientIPFromXFF] or another ClientIPFrom\* middleware |
 | [Recoverer]            | Gracefully absorb panics and prints the stack trace                     |
@@ -384,7 +387,10 @@ with `net/http` can be used with chi's mux.
 [Profiler]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#Profiler
 [ClientIPFromHeader]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#ClientIPFromHeader
 [ClientIPFromXFF]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#ClientIPFromXFF
+[ClientIPFromForwarded]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#ClientIPFromForwarded
+[ClientIPFromProxyHeaders]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#ClientIPFromProxyHeaders
 [ClientIPFromXFFTrustedProxies]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#ClientIPFromXFFTrustedProxies
+[ClientIPFromForwardedTrustedProxies]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#ClientIPFromForwardedTrustedProxies
 [ClientIPFromRemoteAddr]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#ClientIPFromRemoteAddr
 [GetClientIP]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#GetClientIP
 [GetClientIPAddr]: https://pkg.go.dev/github.com/go-chi/chi/v5/middleware#GetClientIPAddr
@@ -419,7 +425,7 @@ with `net/http` can be used with chi's mux.
 
 The legacy [RealIP] middleware is deprecated — it is vulnerable to IP spoofing
 (GHSA-3fxj-6jh8-hvhx, GHSA-rjr7-jggh-pgcp, GHSA-9g5q-2w5x-hmxf) and mutates
-`r.RemoteAddr`. Use one of the four `ClientIPFrom*` middlewares instead — pick
+`r.RemoteAddr`. Use one of the `ClientIPFrom*` middlewares instead — pick
 exactly one based on your network setup — and read the resulting IP with
 [GetClientIP] (string) or [GetClientIPAddr] (`netip.Addr`):
 
@@ -427,8 +433,19 @@ exactly one based on your network setup — and read the resulting IP with
 |---|---|
 | Directly on the public internet, no proxy | `middleware.ClientIPFromRemoteAddr` |
 | Behind nginx (`X-Real-IP`), Cloudflare (`CF-Connecting-IP`), Apache (`X-Client-IP`) | `middleware.ClientIPFromHeader("<your-trusted-header>")` |
-| Behind one or more proxies whose IP ranges you can list | `middleware.ClientIPFromXFF("10.0.0.0/8", ...)` |
-| Behind a known, fixed number of proxies with dynamic IPs | `middleware.ClientIPFromXFFTrustedProxies(2)` |
+| Behind one or more proxies whose IP ranges you can list, emitting `X-Forwarded-For` | `middleware.ClientIPFromXFF("10.0.0.0/8", ...)` |
+| Behind proxies emitting the RFC 7239 `Forwarded` header (`for=...;by=...`) | `middleware.ClientIPFromForwarded("10.0.0.0/8", ...)` |
+| Mixed proxy chain where hops emit either `Forwarded` or `X-Forwarded-For` | `middleware.ClientIPFromProxyHeaders("10.0.0.0/8", ...)` |
+| Behind a known, fixed number of proxies with dynamic IPs (`X-Forwarded-For`) | `middleware.ClientIPFromXFFTrustedProxies(2)` |
+| Behind a known, fixed number of proxies with dynamic IPs (`Forwarded`) | `middleware.ClientIPFromForwardedTrustedProxies(2)` |
+
+Every chain-based resolver treats the TCP peer (`r.RemoteAddr`) as the
+rightmost hop: a peer outside the trusted CIDRs is the client itself, so a
+direct request can never spoof a forwarded address. The result is stored under
+the same context key the [Logger] middleware reads for its `from <ip>` field;
+register the ClientIP middleware **before** `middleware.Logger` so the log
+line carries the resolved IP (otherwise Logger falls back to `r.RemoteAddr`,
+the historical behavior).
 
 ```go
 r := chi.NewRouter()
