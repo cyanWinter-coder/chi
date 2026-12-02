@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -214,7 +215,8 @@ func (c *Compressor) Handler(next http.Handler) http.Handler {
 			contentTypes:     c.allowedTypes,
 			contentWildcards: c.allowedWildcards,
 			encoding:         encoding,
-			compressible:     false, // determined in post-handler
+			isHead:           r.Method == http.MethodHead,
+			compressible:     false, // determined when the first byte is written
 		}
 		if encoder != nil {
 			cw.w = encoder
@@ -228,42 +230,105 @@ func (c *Compressor) Handler(next http.Handler) http.Handler {
 }
 
 // selectEncoder returns the encoder, the name of the encoder, and a closer function.
+// Exactly one representation is chosen: the server-side encoder with the highest
+// precedence that the client accepts (per RFC 9110 quality values). If no
+// configured encoder is acceptable, no encoding is selected and the response is
+// written as-is.
 func (c *Compressor) selectEncoder(h http.Header, w io.Writer) (io.Writer, string, func()) {
-	header := h.Get("Accept-Encoding")
-
-	// Parse the names of all accepted algorithms from the header.
-	accepted := strings.Split(strings.ToLower(header), ",")
+	// A request without an Accept-Encoding header expresses no encoding
+	// preference, so the response is sent unencoded.
+	accepted, present := parseAcceptEncoding(h.Get("Accept-Encoding"))
+	if !present {
+		return nil, "", func() {}
+	}
 
 	// Find supported encoder by accepted list by precedence
 	for _, name := range c.encodingPrecedence {
-		if matchAcceptEncoding(accepted, name) {
-			if pool, ok := c.pooledEncoders[name]; ok {
-				encoder := pool.Get().(ioResetterWriter)
-				cleanup := func() {
-					pool.Put(encoder)
-				}
-				encoder.Reset(w)
-				return encoder, name, cleanup
-
-			}
-			if fn, ok := c.encoders[name]; ok {
-				return fn(w, c.level), name, func() {}
-			}
+		if !accepted.allows(name) {
+			continue
 		}
-
+		if pool, ok := c.pooledEncoders[name]; ok {
+			encoder := pool.Get().(ioResetterWriter)
+			cleanup := func() {
+				pool.Put(encoder)
+			}
+			encoder.Reset(w)
+			return encoder, name, cleanup
+		}
+		if fn, ok := c.encoders[name]; ok {
+			return fn(w, c.level), name, func() {}
+		}
 	}
 
 	// No encoder found to match the accepted encoding
 	return nil, "", func() {}
 }
 
-func matchAcceptEncoding(accepted []string, encoding string) bool {
-	for _, v := range accepted {
-		if strings.Contains(v, encoding) {
-			return true
-		}
+// acceptToken is one entry of a parsed Accept-Encoding header.
+type acceptToken struct {
+	q float64
+}
+
+// acceptEncodings maps lower-cased encoding names to their parsed quality
+// values. starQ holds the quality of a "*" entry, when present.
+type acceptEncodings struct {
+	tokens map[string]acceptToken
+	// star is set when the header contains a "*" entry.
+	star  bool
+	starQ float64
+}
+
+// parseAcceptEncoding parses an Accept-Encoding header value following
+// RFC 9110 §12.5.3. Encoding names are matched case-insensitively and
+// parameters other than q are ignored. The boolean result reports whether
+// the request carried the header at all: a missing header expresses no
+// preference and the response is then sent unencoded.
+func parseAcceptEncoding(header string) (acceptEncodings, bool) {
+	result := acceptEncodings{tokens: make(map[string]acceptToken)}
+	if strings.TrimSpace(header) == "" {
+		return result, false
 	}
-	return false
+	for _, part := range strings.Split(header, ",") {
+		name, params, found := strings.Cut(part, ";")
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			continue
+		}
+
+		q := 1.0
+		if found {
+			for _, param := range strings.Split(params, ";") {
+				key, rawValue, ok := strings.Cut(param, "=")
+				if !ok || strings.TrimSpace(key) != "q" {
+					continue
+				}
+				// Reject malformed quality values instead of silently
+				// treating them as the default weight.
+				if parsed, err := strconv.ParseFloat(strings.Trim(strings.TrimSpace(rawValue), `"`), 64); err == nil {
+					q = parsed
+				}
+			}
+		}
+
+		if name == "*" {
+			result.star = true
+			result.starQ = q
+			continue
+		}
+		result.tokens[name] = acceptToken{q: q}
+	}
+	return result, true
+}
+
+// allows reports whether the given encoding may be used according to the
+// parsed Accept-Encoding header. An explicitly listed encoding is accepted
+// unless it carries q=0. An unlisted encoding is governed exclusively by the
+// "*" wildcard; without a wildcard it is not advertised as acceptable.
+func (a acceptEncodings) allows(encoding string) bool {
+	if token, ok := a.tokens[encoding]; ok {
+		return token.q > 0
+	}
+	return a.star && a.starQ > 0
 }
 
 // An EncoderFunc is a function that wraps the provided io.Writer with a
@@ -287,8 +352,24 @@ type compressResponseWriter struct {
 	contentTypes     map[string]struct{}
 	contentWildcards map[string]struct{}
 	encoding         string
-	wroteHeader      bool
-	compressible     bool
+	isHead           bool
+	// headerRecorded reports whether WriteHeader was called (implicitly or
+	// explicitly). The status itself is held in statusCode and only sent to
+	// the underlying writer when the response is committed.
+	headerRecorded bool
+	// committed reports whether the status and headers were already sent to
+	// the underlying ResponseWriter.
+	committed bool
+	// compressible reports that exactly one encoded representation was
+	// selected when the response was committed.
+	compressible bool
+	// wroteBody reports whether real body bytes reached the encoder. It lets
+	// Close() skip flushing an encoder that a bare Flush() committed but no
+	// Write ever fed.
+	wroteBody bool
+	// statusCode records the code passed to WriteHeader; it is only read
+	// after headerRecorded is set.
+	statusCode int
 }
 
 func (cw *compressResponseWriter) isCompressible() bool {
@@ -307,39 +388,96 @@ func (cw *compressResponseWriter) isCompressible() bool {
 	return false
 }
 
-func (cw *compressResponseWriter) WriteHeader(code int) {
-	if cw.wroteHeader {
-		cw.ResponseWriter.WriteHeader(code) // Allow multiple calls to propagate.
-		return
+// shouldCompress applies the representation negotiation rules to the
+// current response headers. It never mutates anything.
+func (cw *compressResponseWriter) shouldCompress() bool {
+	// HEAD responses never carry a body and bodyless statuses (e.g. 204,
+	// 304) forbid one: no representation is selected.
+	if cw.isHead || bodylessStatus(cw.statusCode) {
+		return false
 	}
-	cw.wroteHeader = true
-	defer cw.ResponseWriter.WriteHeader(code)
 
-	// Already compressed data?
+	// The response already declares a representation: pre-encoded content
+	// passes through untouched instead of being compressed a second time.
 	if cw.Header().Get("Content-Encoding") != "" {
-		return
+		return false
 	}
 
-	if !cw.isCompressible() {
-		cw.compressible = false
+	return cw.encoding != "" && cw.isCompressible()
+}
+
+func (cw *compressResponseWriter) WriteHeader(code int) {
+	if cw.headerRecorded {
+		// Once committed, propagate additional calls the same way the
+		// standard server does; before commit, keep only the first status.
+		if cw.committed {
+			cw.ResponseWriter.WriteHeader(code)
+		}
 		return
 	}
+	cw.headerRecorded = true
+	cw.statusCode = code
 
-	if cw.encoding != "" {
+	// Bodyless responses are committed immediately: they never get a body,
+	// so their headers must be sent exactly as the handler set them.
+	if cw.isHead || bodylessStatus(code) {
+		cw.commit()
+	}
+}
+
+// commit sends the status code and the negotiated headers to the underlying
+// writer. It runs at most once and only when the headers are about to become
+// immutable, i.e. on the first body write or a flush of a bodyful response.
+func (cw *compressResponseWriter) commit() {
+	if cw.committed {
+		return
+	}
+	cw.committed = true
+
+	if cw.shouldCompress() {
+		// Select exactly one representation while the headers are mutable.
 		cw.compressible = true
 		cw.Header().Set("Content-Encoding", cw.encoding)
 		cw.Header().Add("Vary", "Accept-Encoding")
 
-		// The content-length after compression is unknown
+		// The content-length after compression is unknown.
 		cw.Header().Del("Content-Length")
 	}
+
+	cw.ResponseWriter.WriteHeader(cw.statusCode)
+}
+
+// bodylessStatus reports whether the given status code forbids a message
+// body, per RFC 9110 §8.6 and §15.4.
+func bodylessStatus(code int) bool {
+	return code == http.StatusNoContent ||
+		code == http.StatusNotModified ||
+		code < 200
 }
 
 func (cw *compressResponseWriter) Write(p []byte) (int, error) {
-	if !cw.wroteHeader {
+	if !cw.headerRecorded {
 		cw.WriteHeader(http.StatusOK)
 	}
 
+	// HEAD responses never carry a body and bodyless statuses reject writes;
+	// return the same error the standard server would and leave the response
+	// headers untouched.
+	if cw.isHead || bodylessStatus(cw.statusCode) {
+		return 0, http.ErrBodyNotAllowed
+	}
+
+	// A zero-length write carries no bytes, so it neither commits the headers
+	// nor starts an encoder. A response made exclusively of such writes stays
+	// header-only with no encoding framing.
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	// Commit on the first byte. A response whose body is never written is
+	// committed by the deferred Close() without ever selecting an encoding.
+	cw.commit()
+	cw.wroteBody = true
 	return cw.writer().Write(p)
 }
 
@@ -355,6 +493,13 @@ type compressFlusher interface {
 }
 
 func (cw *compressResponseWriter) Flush() {
+	// Flushing commits the headers, applying representation negotiation
+	// before they become immutable.
+	if !cw.headerRecorded {
+		cw.WriteHeader(http.StatusOK)
+	}
+	cw.commit()
+
 	if f, ok := cw.writer().(http.Flusher); ok {
 		f.Flush()
 	}
@@ -385,10 +530,30 @@ func (cw *compressResponseWriter) Push(target string, opts *http.PushOptions) er
 }
 
 func (cw *compressResponseWriter) Close() error {
-	if c, ok := cw.writer().(io.WriteCloser); ok {
+	// A response whose body was never written (e.g. an explicit WriteHeader
+	// followed by no writes) is committed without selecting an encoding: it
+	// keeps exactly the headers the handler set and gets no encoding framing.
+	if !cw.committed {
+		cw.statusCode = cw.effectiveStatus()
+		cw.committed = true
+		cw.ResponseWriter.WriteHeader(cw.statusCode)
+	}
+	// Only flush the encoder when it actually received body bytes; closing a
+	// gzip/deflate writer that a bare Flush() committed but no Write fed would
+	// append an empty encoding stream to the response.
+	if c, ok := cw.writer().(io.WriteCloser); ok && cw.compressible && cw.wroteBody {
 		return c.Close()
 	}
 	return errors.New("chi/middleware: io.WriteCloser is unavailable on the writer")
+}
+
+// effectiveStatus returns the recorded status, defaulting to 200 OK when the
+// handler never called WriteHeader.
+func (cw *compressResponseWriter) effectiveStatus() int {
+	if cw.headerRecorded {
+		return cw.statusCode
+	}
+	return http.StatusOK
 }
 
 func (cw *compressResponseWriter) Unwrap() http.ResponseWriter {
