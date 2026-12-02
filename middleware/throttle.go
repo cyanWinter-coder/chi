@@ -78,6 +78,16 @@ func ThrottleWithOpts(opts ThrottleOpts) func(http.Handler) http.Handler {
 		fn := func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
 
+			// A select below can choose an available token even when ctx.Done
+			// is already ready (Go chooses randomly among ready cases). Reject
+			// requests whose context is already canceled before admitting them
+			// so they neither run the handler nor occupy a slot.
+			if ctx.Err() != nil {
+				t.setRetryAfterHeaderIfNeeded(w, true)
+				http.Error(w, errContextCanceled, t.statusCode)
+				return
+			}
+
 			select {
 
 			case <-ctx.Done():
