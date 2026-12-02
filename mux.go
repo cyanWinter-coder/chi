@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 var _ Router = &Mux{}
@@ -20,11 +21,15 @@ var _ Router = &Mux{}
 // into many smaller parts composed of middlewares and end handlers.
 type Mux struct {
 	// The computed mux handler made of the chained middleware stack and
-	// the tree router
-	handler http.Handler
+	// the tree router. It is stored behind an atomic pointer so that
+	// Reload can publish it safely while requests are in flight.
+	handler atomic.Pointer[http.Handler]
 
-	// The radix trie router
-	tree *node
+	// The radix trie router, behind an atomic pointer shared with inline
+	// muxes derived via With()/Group(). Reload swaps the whole tree
+	// atomically, so a request always routes through either the complete
+	// old tree or the complete new one.
+	tree *atomic.Pointer[node]
 
 	// Custom method not allowed handler
 	methodNotAllowedHandler http.HandlerFunc
@@ -45,12 +50,27 @@ type Mux struct {
 	// Controls the behaviour of middleware chain generation when a mux
 	// is registered as an inline group inside another mux.
 	inline bool
+
+	// reloadMu serializes Reload calls, so each reload builds on the tree
+	// published by the previous one.
+	reloadMu sync.Mutex
+
+	// checkConflicts makes route registration validate each new route
+	// against the routes already in the tree, panicking with a
+	// *RouteConflictError instead of silently overwriting an existing
+	// route. It is set on the shadow mux used by Reload.
+	checkConflicts bool
+
+	// reloadOf points at the mux a Reload shadow will publish to, used to
+	// extend Mount's self-mount guard across the reload boundary.
+	reloadOf *Mux
 }
 
 // NewMux returns a newly initialized Mux object that implements the Router
 // interface.
 func NewMux() *Mux {
-	mux := &Mux{tree: &node{}, pool: &sync.Pool{}}
+	mux := &Mux{tree: new(atomic.Pointer[node]), pool: &sync.Pool{}}
+	mux.tree.Store(&node{})
 	mux.pool.New = func() any {
 		return NewRouteContext()
 	}
@@ -62,7 +82,8 @@ func NewMux() *Mux {
 // reuse routing contexts for each request.
 func (mx *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Ensure the mux has some routes defined on the mux
-	if mx.handler == nil {
+	handler := mx.getHandler()
+	if handler == nil {
 		mx.NotFoundHandler().ServeHTTP(w, r)
 		return
 	}
@@ -70,7 +91,7 @@ func (mx *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Check if a routing context already exists from a parent router.
 	rctx, _ := r.Context().Value(RouteCtxKey).(*Context)
 	if rctx != nil {
-		mx.handler.ServeHTTP(w, r)
+		handler.ServeHTTP(w, r)
 		return
 	}
 
@@ -87,7 +108,7 @@ func (mx *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(context.WithValue(r.Context(), RouteCtxKey, rctx))
 
 	// Serve the request and once its done, put the request context back in the sync pool
-	mx.handler.ServeHTTP(w, r)
+	handler.ServeHTTP(w, r)
 	mx.pool.Put(rctx)
 }
 
@@ -98,7 +119,7 @@ func (mx *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // change the course of the request execution, or set request-scoped values for
 // the next http.Handler.
 func (mx *Mux) Use(middlewares ...func(http.Handler) http.Handler) {
-	if mx.handler != nil {
+	if mx.getHandler() != nil {
 		panic("chi: all middlewares must be defined before routes on a mux")
 	}
 	mx.middlewares = append(mx.middlewares, middlewares...)
@@ -242,7 +263,7 @@ func (mx *Mux) MethodNotAllowed(handlerFn http.HandlerFunc) {
 func (mx *Mux) With(middlewares ...func(http.Handler) http.Handler) Router {
 	// Similarly as in handle(), we must build the mux handler once additional
 	// middleware registration isn't allowed for this stack, like now.
-	if !mx.inline && mx.handler == nil {
+	if !mx.inline && mx.getHandler() == nil {
 		mx.updateRouteHandler()
 	}
 
@@ -257,6 +278,7 @@ func (mx *Mux) With(middlewares ...func(http.Handler) http.Handler) Router {
 	im := &Mux{
 		pool: mx.pool, inline: true, parent: mx, tree: mx.tree, middlewares: mws,
 		notFoundHandler: mx.notFoundHandler, methodNotAllowedHandler: mx.methodNotAllowedHandler,
+		checkConflicts: mx.checkConflicts, reloadOf: mx.reloadOf,
 	}
 
 	return im
@@ -280,6 +302,7 @@ func (mx *Mux) Route(pattern string, fn func(r Router)) Router {
 		panic(fmt.Sprintf("chi: attempting to Route() a nil subrouter on '%s'", pattern))
 	}
 	subRouter := NewRouter()
+	subRouter.checkConflicts = mx.checkConflicts
 	fn(subRouter)
 	mx.Mount(pattern, subRouter)
 	return subRouter
@@ -298,9 +321,13 @@ func (mx *Mux) Mount(pattern string, handler http.Handler) {
 	}
 
 	// Provide runtime safety for ensuring a pattern isn't mounted on an existing
-	// routing pattern.
-	if mx.tree.findPattern(pattern+"*") || mx.tree.findPattern(pattern+"/*") {
-		panic(fmt.Sprintf("chi: attempting to Mount() a handler on an existing path, '%s'", pattern))
+	// routing pattern. The conflict error reports both the mount pattern and
+	// the existing route it collides with.
+	if mx.tree.Load().findPattern(pattern + "*") {
+		panic(&RouteConflictError{Pattern: pattern, Existing: pattern + "*"})
+	}
+	if mx.tree.Load().findPattern(pattern + "/*") {
+		panic(&RouteConflictError{Pattern: pattern, Existing: pattern + "/*"})
 	}
 
 	// Assign sub-Router's with the parent not found & method not allowed handler if not specified.
@@ -308,8 +335,10 @@ func (mx *Mux) Mount(pattern string, handler http.Handler) {
 
 	// Provide runtime safety for ensuring a router isn't mounted onto itself,
 	// which includes an inline mux derived from it via With()/Group() since
-	// that shares the same underlying tree. See issue #843.
-	if ok && subr.tree == mx.tree {
+	// that shares the same underlying tree. When mounting onto a Reload
+	// shadow, the mux being reloaded counts as "itself" too, since the
+	// shadow's tree is published back onto it. See issue #843.
+	if ok && (subr.tree == mx.tree || (mx.reloadOf != nil && subr.tree == mx.reloadOf.tree)) {
 		panic(fmt.Sprintf("chi: attempting to Mount() a router onto itself on '%s'", pattern))
 	}
 
@@ -356,7 +385,7 @@ func (mx *Mux) Mount(pattern string, handler http.Handler) {
 // Routes returns a slice of routing information from the tree,
 // useful for traversing available routes of a router.
 func (mx *Mux) Routes() []Route {
-	return mx.tree.routes()
+	return mx.tree.Load().routes()
 }
 
 // Middlewares returns a slice of middleware handler functions.
@@ -385,7 +414,7 @@ func (mx *Mux) Find(rctx *Context, method, path string) string {
 		return ""
 	}
 
-	node, _, _ := mx.tree.FindRoute(rctx, m, path)
+	node, _, _ := mx.tree.Load().FindRoute(rctx, m, path)
 	pattern := rctx.routePattern
 
 	if node != nil {
@@ -433,21 +462,21 @@ func (mx *Mux) handle(method methodTyp, pattern string, handler http.Handler) *n
 	}
 
 	// Build the computed routing handler for this routing pattern.
-	if !mx.inline && mx.handler == nil {
+	if !mx.inline && mx.getHandler() == nil {
 		mx.updateRouteHandler()
 	}
 
 	// Build endpoint handler with inline middlewares for the route
 	var h http.Handler
 	if mx.inline {
-		mx.handler = http.HandlerFunc(mx.routeHTTP)
+		mx.setHandler(http.HandlerFunc(mx.routeHTTP))
 		h = Chain(mx.middlewares...).Handler(handler)
 	} else {
 		h = handler
 	}
 
 	// Add the endpoint to the tree and return the node
-	return mx.tree.InsertRoute(method, pattern, h)
+	return mx.tree.Load().insertRoute(method, pattern, h, mx.checkConflicts)
 }
 
 // routeHTTP routes a http.Request through the Mux routing tree to serve
@@ -480,7 +509,7 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Find the route
-	if _, _, h := mx.tree.FindRoute(rctx, method, routePath); h != nil {
+	if _, _, h := mx.tree.Load().FindRoute(rctx, method, routePath); h != nil {
 		// Set http.Request path values from our request context
 		for i, key := range rctx.URLParams.Keys {
 			value := rctx.URLParams.Values[i]
@@ -509,7 +538,7 @@ func (mx *Mux) nextRoutePath(rctx *Context) string {
 
 // Recursively update data on child routers.
 func (mx *Mux) updateSubRoutes(fn func(subMux *Mux)) {
-	for _, r := range mx.tree.routes() {
+	for _, r := range mx.tree.Load().routes() {
 		subMux, ok := r.SubRoutes.(*Mux)
 		if !ok {
 			continue
@@ -518,12 +547,27 @@ func (mx *Mux) updateSubRoutes(fn func(subMux *Mux)) {
 	}
 }
 
+// getHandler returns the computed mux handler, or nil if no routes have been
+// registered yet. It is safe for concurrent use with Reload.
+func (mx *Mux) getHandler() http.Handler {
+	if h := mx.handler.Load(); h != nil {
+		return *h
+	}
+	return nil
+}
+
+// setHandler stores the computed mux handler. It is safe for concurrent use
+// with ServeHTTP.
+func (mx *Mux) setHandler(h http.Handler) {
+	mx.handler.Store(&h)
+}
+
 // updateRouteHandler builds the single mux handler that is a chain of the middleware
 // stack, as defined by calls to Use(), and the tree router (Mux) itself. After this
 // point, no other middlewares can be registered on this Mux's stack. But you can still
 // compose additional middlewares via Group()'s or using a chained middleware handler.
 func (mx *Mux) updateRouteHandler() {
-	mx.handler = chain(mx.middlewares, http.HandlerFunc(mx.routeHTTP))
+	mx.setHandler(chain(mx.middlewares, http.HandlerFunc(mx.routeHTTP)))
 }
 
 // methodNotAllowedHandler is a helper function to respond with a 405,

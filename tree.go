@@ -136,6 +136,41 @@ type endpoint struct {
 	paramKeys []string
 }
 
+// setHandler records the handler, pattern and param keys on the endpoint.
+// When checkConflicts is set, replacing the handler of a *different* pattern
+// panics with a *RouteConflictError naming both patterns, instead of silently
+// overwriting the existing route. Re-registering the same pattern remains an
+// update, as chi has always allowed.
+func (e *endpoint) setHandler(handler http.Handler, pattern string, paramKeys []string, checkConflicts bool) {
+	if checkConflicts && e.handler != nil && e.pattern != "" && e.pattern != pattern {
+		panic(&RouteConflictError{Pattern: pattern, Existing: e.pattern})
+	}
+	e.handler = handler
+	e.pattern = pattern
+	e.paramKeys = paramKeys
+}
+
+// RouteConflictError describes a route registration that collides with a
+// route already present in the routing tree - for example a duplicate
+// Mount(), or two routes that match the same requests but use different
+// param names, such as "/users/{id}" and "/users/{name}". It reports both
+// source paths: the pattern being registered and the existing route it
+// conflicts with.
+//
+// Route registration panics with a *RouteConflictError; Mux.Reload recovers
+// the panic and returns it as an error instead.
+type RouteConflictError struct {
+	// Pattern is the route pattern being registered.
+	Pattern string
+
+	// Existing is the pattern of the conflicting route already in the tree.
+	Existing string
+}
+
+func (e *RouteConflictError) Error() string {
+	return fmt.Sprintf("chi: routing pattern '%s' conflicts with existing route '%s'", e.Pattern, e.Existing)
+}
+
 func (s endpoints) Value(method methodTyp) *endpoint {
 	mh, ok := s[method]
 	if !ok {
@@ -146,6 +181,10 @@ func (s endpoints) Value(method methodTyp) *endpoint {
 }
 
 func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handler) *node {
+	return n.insertRoute(method, pattern, handler, false)
+}
+
+func (n *node) insertRoute(method methodTyp, pattern string, handler http.Handler, checkConflicts bool) *node {
 	var parent *node
 	search := pattern
 
@@ -153,7 +192,7 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
 		// Handle key exhaustion
 		if len(search) == 0 {
 			// Insert or update the node's leaf handler
-			n.setEndpoint(method, handler, pattern)
+			n.setEndpoint(method, handler, pattern, checkConflicts)
 			return n
 		}
 
@@ -181,7 +220,7 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
 		if n == nil {
 			child := &node{label: label, tail: segTail, prefix: search}
 			hn := parent.addChild(child, search)
-			hn.setEndpoint(method, handler, pattern)
+			hn.setEndpoint(method, handler, pattern, checkConflicts)
 
 			return hn
 		}
@@ -221,7 +260,7 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
 		// If the new key is a subset, set the method/handler on this node and finish.
 		search = search[commonPrefix:]
 		if len(search) == 0 {
-			child.setEndpoint(method, handler, pattern)
+			child.setEndpoint(method, handler, pattern, checkConflicts)
 			return child
 		}
 
@@ -232,7 +271,7 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
 			prefix: search,
 		}
 		hn := child.addChild(subchild, search)
-		hn.setEndpoint(method, handler, pattern)
+		hn.setEndpoint(method, handler, pattern, checkConflicts)
 		return hn
 	}
 }
@@ -350,7 +389,7 @@ func (n *node) getEdge(ntyp nodeTyp, label, tail byte, prefix string) *node {
 	return nil
 }
 
-func (n *node) setEndpoint(method methodTyp, handler http.Handler, pattern string) {
+func (n *node) setEndpoint(method methodTyp, handler http.Handler, pattern string, checkConflicts bool) {
 	// Set the handler for the method type on the node
 	if n.endpoints == nil {
 		n.endpoints = make(endpoints)
@@ -363,20 +402,14 @@ func (n *node) setEndpoint(method methodTyp, handler http.Handler, pattern strin
 	}
 	if method&mALL == mALL {
 		h := n.endpoints.Value(mALL)
-		h.handler = handler
-		h.pattern = pattern
-		h.paramKeys = paramKeys
+		h.setHandler(handler, pattern, paramKeys, checkConflicts)
 		for _, m := range methodMap {
 			h := n.endpoints.Value(m)
-			h.handler = handler
-			h.pattern = pattern
-			h.paramKeys = paramKeys
+			h.setHandler(handler, pattern, paramKeys, checkConflicts)
 		}
 	} else {
 		h := n.endpoints.Value(method)
-		h.handler = handler
-		h.pattern = pattern
-		h.paramKeys = paramKeys
+		h.setHandler(handler, pattern, paramKeys, checkConflicts)
 	}
 }
 
@@ -586,6 +619,37 @@ func (n *node) findEdge(ntyp nodeTyp, label byte) *node {
 
 func (n *node) isLeaf() bool {
 	return n.endpoints != nil
+}
+
+// clone returns a deep copy of the node and its subtree. Endpoints, children
+// and their sub-trees are copied so the clone can be modified independently;
+// handlers, regexp matchers, param keys and subroute routers are shared with
+// the original, as they are treated as immutable after registration. Mux
+// uses clone to stage route changes on a private tree before publishing them
+// atomically - see Mux.Reload.
+func (n *node) clone() *node {
+	c := *n
+
+	if n.endpoints != nil {
+		c.endpoints = make(endpoints, len(n.endpoints))
+		for m, e := range n.endpoints {
+			ec := *e
+			c.endpoints[m] = &ec
+		}
+	}
+
+	for t, ns := range n.children {
+		if ns == nil {
+			continue
+		}
+		cloned := make(nodes, len(ns))
+		for i, nd := range ns {
+			cloned[i] = nd.clone()
+		}
+		c.children[t] = cloned
+	}
+
+	return &c
 }
 
 func (n *node) findPattern(pattern string) bool {
